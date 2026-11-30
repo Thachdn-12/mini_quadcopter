@@ -1,0 +1,45 @@
+menu "Mini quadcopter"
+    config QUAD_PID_ENABLED
+        bool "Enable network PID controller"
+        default y
+        help
+            Run attitude/rate control from network pilot setpoints. Gains and
+            sensor/motor signs need bench validation. Disable this worker when
+            using the local direct motor or mixer APIs for bench commands.
+
+    choice QUAD_NETWORK_MODE
+        prompt "Control link"
+        default QUAD_NETWORK_WIFI
+        config QUAD_NETWORK_WIFI
+            bool "Wi-Fi SoftAP + web controller"
+            select HTTPD_WS_SUPPORT
+            select HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
+        config QUAD_NETWORK_BLE
+            bool "BLE GATT + Web Bluetooth"
+            select BT_ENABLED
+    endchoice
+
+    config QUAD_WIFI_SSID
+        string "Wi-Fi access point name"
+        depends on QUAD_NETWORK_WIFI
+        default "MiniQuadcopter"
+
+    config QUAD_WIFI_PASSWORD
+        string "Wi-Fi password (8..63 characters; change before use)"
+        depends on QUAD_NETWORK_WIFI
+        default "quadbench123"
+
+    config QUAD_BLE_PASSKEY
+        int "BLE pairing passkey (six digits, including leading zeroes)"
+        depends on QUAD_NETWORK_BLE
+        range 0 999999
+        default 123456
+endmenu
+
+# Project configuration is parsed before the SDK component Kconfigs.
+choice BT_HOST
+    default BT_NIMBLE_ENABLED if QUAD_NETWORK_BLE
+endchoice
+
+config BT_NIMBLE_NVS_PERSIST
+    default y if QUAD_NETWORK_BLE
