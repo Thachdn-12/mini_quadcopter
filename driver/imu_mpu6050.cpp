@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -12,6 +13,7 @@ constexpr uint8_t kWhoAmI = 0x75;
 constexpr uint8_t kPowerManagement = 0x6B;
 constexpr uint8_t kInterruptStatus = 0x3A;
 constexpr int kI2cTimeoutMs = 20;
+constexpr char kTag[] = "TASK MPU6050";
 
 void delay_ms(unsigned ms) {
     vTaskDelay(pdMS_TO_TICKS(ms) > 0 ? pdMS_TO_TICKS(ms) : 1);
@@ -74,8 +76,15 @@ esp_err_t Mpu6050::init(const ImuConfig& config) {
     uint8_t identity = 0;
     err = read_registers(kWhoAmI, &identity, 1);
     if (err != ESP_OK) return fail(err);
-    // WHO_AM_I is 0x68 even when AD0 selects address 0x69.
-    if (identity != 0x68) return fail(ESP_ERR_NOT_SUPPORTED);
+    // MPU-6050 reports 0x68; MPU-6500 reports 0x70. AD0 changes the I2C
+    // address, not WHO_AM_I. Both parts use the register subset configured here.
+    if (identity != 0x68 && identity != 0x70) {
+        ESP_LOGE(kTag, "Unsupported IMU at I2C address 0x%02x: WHO_AM_I=0x%02x (supported: 0x68/0x70)",
+                 config.address, identity);
+        return fail(ESP_ERR_NOT_SUPPORTED);
+    }
+    ESP_LOGI(kTag, "Detected %s (WHO_AM_I=0x%02x)",
+             identity == 0x70 ? "MPU-6500" : "MPU-6050", identity);
     err = write_register(kPowerManagement, 0x80);  // Device reset.
     if (err != ESP_OK) return fail(err);
     delay_ms(100);
@@ -152,21 +161,47 @@ esp_err_t Mpu6050::calibrate(size_t sample_count) {
     // Discard any pending sample before collecting fresh calibration data.
     ImuSample sample{};
     esp_err_t err = read_uncalibrated(sample);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "Calibration initial read failed: %s", esp_err_to_name(err));
+        return err;
+    }
     for (size_t n = 1; n <= sample_count; ++n) {
         err = read_uncalibrated(sample);
-        if (err != ESP_OK) return err;
+        if (err != ESP_OK) {
+            ESP_LOGE(kTag, "Calibration read %u/%u failed: %s", static_cast<unsigned>(n),
+                     static_cast<unsigned>(sample_count), esp_err_to_name(err));
+            return err;
+        }
         const float values[] = {sample.accel_g.x, sample.accel_g.y, sample.accel_g.z,
                                 sample.gyro_dps.x, sample.gyro_dps.y, sample.gyro_dps.z};
         for (size_t axis = 0; axis < 6; ++axis) stats[axis].add(values[axis], n);
     }
+    ESP_LOGI(kTag, "Calibration accel mean[g]=%.4f,%.4f,%.4f std[g]=%.4f,%.4f,%.4f",
+             stats[0].mean, stats[1].mean, stats[2].mean,
+             std::sqrt(stats[0].variance(sample_count)), std::sqrt(stats[1].variance(sample_count)),
+             std::sqrt(stats[2].variance(sample_count)));
+    ESP_LOGI(kTag, "Calibration gyro mean[dps]=%.3f,%.3f,%.3f std[dps]=%.3f,%.3f,%.3f",
+             stats[3].mean, stats[4].mean, stats[5].mean,
+             std::sqrt(stats[3].variance(sample_count)), std::sqrt(stats[4].variance(sample_count)),
+             std::sqrt(stats[5].variance(sample_count)));
     // Reject wrong pose, strong rotation and vibration rather than learning them as bias.
     if (std::fabs(stats[0].mean) > 0.15 || std::fabs(stats[1].mean) > 0.15 ||
-        std::fabs(stats[2].mean - 1.0) > 0.15) return ESP_ERR_INVALID_STATE;
+        std::fabs(stats[2].mean - 1.0) > 0.15) {
+        ESP_LOGW(kTag, "Calibration rejected: require accel X/Y within +/-0.15 g and Z within 0.85..1.15 g; keep +Z up");
+        return ESP_ERR_INVALID_STATE;
+    }
     for (size_t axis = 0; axis < 6; ++axis) {
         const double max_variance = axis < 3 ? 0.0004 : 0.25;
-        if (stats[axis].variance(sample_count) > max_variance ||
-            (axis >= 3 && std::fabs(stats[axis].mean) > 5.0)) {
+        if (stats[axis].variance(sample_count) > max_variance) {
+            ESP_LOGW(kTag, "Calibration rejected: %s %c std=%.4f exceeds %.4f %s",
+                     axis < 3 ? "accel" : "gyro", static_cast<int>('X' + axis % 3),
+                     std::sqrt(stats[axis].variance(sample_count)), std::sqrt(max_variance),
+                     axis < 3 ? "g" : "dps");
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (axis >= 3 && std::fabs(stats[axis].mean) > 5.0) {
+            ESP_LOGW(kTag, "Calibration rejected: gyro %c mean=%.3f dps exceeds +/-5 dps",
+                     static_cast<int>('X' + axis % 3), stats[axis].mean);
             return ESP_ERR_INVALID_STATE;
         }
     }
