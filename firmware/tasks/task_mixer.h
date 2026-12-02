@@ -18,7 +18,7 @@ struct MixerCommand {
 
 // Call after start_tasks succeeds. Copies the latest demand without blocking.
 // Submit disarmed zero throttle, call request_arm(), then submit with armed=true.
-// Refresh within the motor command's 100 ms lifetime, including at zero throttle.
+// Refresh within the motor command's kMotorCommandMaxAgeUs lifetime, including at zero throttle.
 // Invalid input queues a disarmed stop and returns ESP_ERR_INVALID_ARG.
 // Use this pipeline or the direct motor API, never concurrent producers of both.
 esp_err_t submit_mixer_command(const MixerInput& input, bool armed = false);

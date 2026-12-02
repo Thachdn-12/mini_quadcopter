@@ -2,11 +2,11 @@
 
 > A compact DIY quadcopter project focused on embedded firmware, sensor fusion, motor PWM control, and flight stabilization.
 
-**Status:** IMU, attitude, motor PWM, telemetry and task startup are implemented using ESP-IDF FreeRTOS. Hardware validation is pending; **not flight-ready**.
+**Status:** IMU, attitude, motor mixing, motor PWM, failsafe supervision, telemetry, selectable Wi-Fi/BLE pilot transport and a browser controller are implemented using ESP-IDF FreeRTOS. Cascaded attitude/rate PID is connected to the pilot link and mixer; gains and frame/motor signs still require hardware tuning. Hardware validation is pending; **not flight-ready**.
 
 ## 1. Project overview
 
-Build a small X-layout quadcopter with an **ESP32-C3 Mini**, **MPU6050 6-axis IMU**, and **four 3.7 V Coreless 720 brushed motors**. The intended flight controller reads inertial data over I²C, estimates attitude, computes stabilization corrections, and drives four independent motor PWM channels. Current source covers sensor acquisition, roll/pitch estimation and motor PWM; PID control and motor mixing are not implemented.
+Build a small X-layout quadcopter with an **ESP32-C3 Mini**, **MPU6050 6-axis IMU**, and **four 3.7 V Coreless 720 brushed motors**. The intended flight controller reads inertial data over I²C, estimates attitude, computes stabilization corrections, and drives four independent motor PWM channels. Current source covers sensor acquisition, roll/pitch estimation, X-quad motor mixing, motor PWM and Wi-Fi/BLE exchange with `app_control`. Cascaded attitude/rate PID connects expiring pilot commands to the mixer; failsafe supervision gates motor output.
 
 The initial objective is a safe, repeatable bench prototype, followed by a restrained test rig and only then controlled flight testing.
 
@@ -159,17 +159,18 @@ The application uses **C++17**, **ESP-IDF 5.5.6** and the **ESP32-C3** target. P
 
 ### Directory layout
 
-Generated build directories and SDK internals are omitted below. `app_control/` is currently empty; local `tests/` files are ignored by Git and are outside the firmware build.
+Generated build directories and SDK internals are omitted below. `app_control/` contains the static browser controller; local `tests/` files are ignored by Git and are outside the firmware build.
 
 ```text
 mini_quadcopter/
 ├── README.md
 ├── CMakeLists.txt                 # Build entry point from repository root
+├── esp-idf-monitor.cfg            # Ctrl+C exits the host monitor
 ├── platformio.ini                # Basic PlatformIO board/framework configuration
 ├── .vscode/settings.json         # CMake source and IntelliSense settings
 ├── cmake/
 │   └── esp_idf.cmake             # Select bundled SDK and ESP32-C3 minimal build
-├── app_control/                  # Empty; control application not implemented
+├── app_control/                  # HTML/JS/CSS controller for Wi-Fi or BLE
 ├── driver/
 │   ├── gpio.{h,cpp}
 │   ├── i2c.{h,cpp}
@@ -179,25 +180,39 @@ mini_quadcopter/
 │   └── motor_pwm.{h,cpp}
 ├── firmware/
 │   ├── CMakeLists.txt            # Build entry point used by VS Code
+│   ├── esp-idf-monitor.cfg       # Same exit shortcut when running from firmware/
 │   ├── sdkconfig.defaults       # FreeRTOS tick rate: 1000 Hz
+│   ├── sdkconfig.ble.defaults   # Optional BLE build configuration
 │   ├── main/
 │   │   ├── CMakeLists.txt        # Application sources, includes and SDK dependencies
+│   │   ├── Kconfig.projbuild    # Select control link and credentials
 │   │   └── app_main.cpp         # Calls quad::start_tasks()
+│   ├── network/
+│   │   ├── network_transport.h # Shared backend callbacks and packet size
+│   │   ├── network_wifi.cpp    # SoftAP, embedded web assets, WebSocket
+│   │   └── network_ble.cpp     # Authenticated NimBLE GATT service
 │   ├── tasks/
 │   │   ├── task_manager.{h,cpp} # Create queues/tasks using ESP-IDF FreeRTOS
 │   │   ├── task_context.h       # Internal queue handles and worker declarations
 │   │   ├── task_messages.h      # IMU/attitude messages and freshness checks
 │   │   ├── task_mpu6050.cpp
 │   │   ├── task_motor.{h,cpp}
+│   │   ├── task_mixer.{h,cpp}
 │   │   ├── task_attitude.cpp
 │   │   ├── attitude_processor.{h,cpp}
 │   │   ├── task_telemetry.cpp
-│   │   └── failsafe.{h,cpp}     # Empty placeholders
+│   │   ├── task_network.{h,cpp} # Pilot validation, expiry and telemetry snapshots
+│   │   ├── task_pid.{h,cpp}     # Cascaded attitude/rate control
+│   │   └── task_failsafe.{h,cpp} # Arming, health checks and latched faults
 │   ├── attitude_estimator.{h,cpp}
-│   └── pid_controller.{h,cpp}   # Empty placeholders
+│   └── motor_mixer.{h,cpp}       # Pure X-layout mixing and output limits
 ├── docs/
 │   ├── imu-mpu6050.md
 │   ├── motor-task.md
+│   ├── mixer-task.md
+│   ├── failsafe-task.md
+│   ├── network-task.md
+│   ├── pid-task.md
 │   ├── esp32-c3_datasheet_en.pdf
 │   └── esp32-c3_technical_reference_manual_en.pdf
 ├── scripts/
@@ -212,37 +227,66 @@ mini_quadcopter/
 
 The project uses the FreeRTOS kernel bundled at `third_party/esp-idf/components/freertos/`, including its native task, queue and notification APIs. No separate project-level `freertos/` directory is needed. The application component declares `freertos` as an ESP-IDF dependency.
 
-`firmware/main/app_main.cpp` calls `quad::start_tasks()` from `firmware/tasks/task_manager.h`. Its implementation creates three queues of length one and four workers through `xQueueCreate()` and `xTaskCreate()`. Queue handles and worker entry declarations live in `firmware/tasks/task_context.h`.
+`firmware/main/app_main.cpp` calls `quad::start_tasks()` from `firmware/tasks/task_manager.h`. Its implementation creates five queues of length one and eight workers through `xQueueCreate()` and `xTaskCreate()`. The network worker creates its bounded receive queue and the selected SDK transport after startup. Queue handles and worker entry declarations live in `firmware/tasks/task_context.h`.
 
 Workers initially wait for a task notification. The manager releases them only after every queue and task has been created; allocation failure deletes blocked workers and queues and returns `ESP_ERR_NO_MEM`. Successful startup means workers were created; peripheral initialization happens inside each worker. Repeated startup returns `ESP_ERR_INVALID_STATE`.
 
-The MPU6050 and motor tasks use priority 5, attitude priority 4 and telemetry priority 1, with a 4096-byte stack for each worker. These initial settings still require validation on hardware.
+The failsafe task uses priority 6; MPU6050, mixer and motor tasks use priority 5, attitude and PID priority 4, network priority 3 and telemetry priority 1, with a 4096-byte stack for each application worker. SDK network tasks have their own stacks and priorities. These initial settings still require validation on hardware.
 
 ### Application tasks
 
-Worker source files, entry functions and FreeRTOS task names follow `task_<module>`, for example `task_mpu6050.cpp`, `quad::task_mpu6050()` and `"task_mpu6050"`. New workers should follow the same convention.
+Worker source files and FreeRTOS task names follow `task_<module>`, for example `task_mpu6050.cpp` and `"task_mpu6050"`. Entry functions currently use `task_<module>_init()`, including `quad::task_failsafe_init()`. New workers should follow the same convention.
 
 | Source                                | Responsibility                                                                                       |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | `firmware/tasks/task_mpu6050.cpp`   | Own the MPU6050 driver; initialize, wait 2 seconds, calibrate and publish fresh samples              |
 | `firmware/tasks/task_motor.cpp`     | Own the PWM driver; initialize outputs at zero, consume commands and stop on stale/disarmed commands |
+| `firmware/tasks/task_failsafe.cpp`  | Manage DISARMED/READY/ARMED/FAULT, health checks, input/output deadlines and emergency stop          |
+| `firmware/tasks/task_mixer.cpp`     | Consume normalized throttle/roll/pitch/yaw demands, mix M1–M4 duties and forward motor commands     |
 | `firmware/tasks/task_attitude.cpp`  | Consume IMU messages and publish roll/pitch estimates through `AttitudeProcessor`                  |
 | `firmware/tasks/task_telemetry.cpp` | Log state, measured sample rate, errors, skipped samples and valid angles every second               |
+| `firmware/tasks/task_pid.cpp`       | Run roll/pitch attitude-to-rate and three rate PIDs, preserving network command expiry               |
+| `firmware/tasks/task_network.cpp`   | Validate Wi-Fi/BLE pilot packets, expose expiring setpoints and return telemetry to the web app      |
 
 ```text
 task_mpu6050 → driver/imu_mpu6050 → driver/i2c → ESP-IDF I²C → MPU6050
      └─→ [ImuFrame queue] → task_attitude → [AttitudeFrame queue] → task_telemetry
+                                └─→ [PID frame queue] → task_pid
 
-command producer → [MotorCommand queue] → task_motor → driver/motor_pwm
+task_pid → [MixerCommand queue] → task_mixer → [MotorCommand queue]
+                                                               ↓
+                                                           task_motor
+                                                               ↓
+                                                        driver/motor_pwm
                                                         ├─→ driver/gpio
                                                         └─→ ESP-IDF LEDC → motors
+
+app_control ↔ Wi-Fi or BLE ↔ task_network → PilotCommand snapshot
+                                              ↓
+                                   task_pid (attitude/rate control)
 ```
 
 Workers wait for a startup notification before using their context. Their `xQueueOverwrite()` calls require queues of length one, carrying copied messages so sampling can proceed independently of logging. Cumulative counters track sample loss and read errors. IMU data older than 100 ms is invalidated, and telemetry checks freshness again before logging angles.
 
 Hardware access stays in `task_mpu6050` and `task_motor`. Drivers handle peripheral operations; workers handle scheduling, messages and command validity. `task_attitude` and `task_telemetry` consume copied data.
 
-Motor commands use `MotorDuty` in M1–M4 order, with values from **0 to 1023**. Commands require `armed=true` and a timestamp less than **100 ms** old. The worker checks for commands every 10 ms and stops output when the latest command becomes inactive. Call `submit_motor_command()` after successful startup; the manager stamps and copies the latest command into the queue. Invalid duty values return `ESP_ERR_INVALID_ARG` and replace the pending command with a disarmed stop. There is currently no command producer in the boot application, so initialized outputs remain at zero. These checks do not replace a complete flight failsafe. See [motor task and PWM interface](docs/motor-task.md) for interface notes.
+Motor commands use `MotorDuty` in M1–M4 order, with values from **0 to 1023**. Commands require successful `request_arm()`, `armed=true` and a timestamp less than **100 ms** old. Both direct duty and mixer APIs are gated by the failsafe supervisor. The worker checks for commands every 10 ms and stops output when the latest command becomes inactive. Call `submit_motor_command()` after successful startup; the manager stamps and copies the latest command into the queue. Invalid duty values return `ESP_ERR_INVALID_ARG` and replace the pending command with a disarmed stop. The mixer pipeline accepts normalized demands through `submit_mixer_command()` and forwards motor commands with the original submission timestamp. The direct motor API remains available for bench use; use one command path at a time. The PID worker produces mixer commands from fresh post-arm pilot input. Outputs stay zero until an explicit Arm request succeeds. Disable **Mini quadcopter → Enable network PID controller** before using the local bench command APIs, so only one producer writes output queues. The supervisor enforces worker health and latched command-loss faults; battery monitoring remains pending. See [motor task and PWM interface](docs/motor-task.md) for interface notes.
+
+### Failsafe and explicit arming
+
+`task_failsafe_init()` monitors state at 10 ms intervals, while worker reports and the motor output gate also evaluate the same protected state synchronously. Readiness requires streaming, error-free IMU data, a valid attitude estimate, a healthy motor worker and a fresh disarmed zero-demand input. All freshness limits are 100 ms. `armed=true` is command intent; it cannot arm the system by itself.
+
+On an explicit operator request, call `request_arm()` after submitting a fresh disarmed zero-throttle mixer input or zero-duty motor input. After successful arming, publish new armed commands within 100 ms, including when holding zero throttle. Invalid input, sensor/attitude loss, motor error/heartbeat loss, missing producer/mixer output or `request_emergency_stop()` latches `FAULT`. The motor worker independently gates PWM and attempts to stop output on its next check. A command queued before the current arm time cannot enable output.
+
+Recovery requires `request_disarm()`, restored health, a new disarmed zero-demand command and another explicit arm request. Ordinary disarmed submissions stop output but do not acknowledge a latched fault. The boot application never calls `request_arm()`. See [failsafe states, APIs and limits](docs/failsafe-task.md).
+
+### X-quad mixer
+
+`firmware/tasks/task_mixer.{h,cpp}` receives the latest `MixerCommand` through a queue of length one. The pure calculation is in `firmware/motor_mixer.{h,cpp}`: throttle is 0..1, and roll/pitch/yaw corrections are -1..1 in normalized PWM units. These inputs are controller outputs, not angle setpoints or physical thrust/torque.
+
+The mixer uses `M1=T+R+P+Y`, `M2=T-R+P-Y`, `M3=T+R-P-Y`, `M4=T-R-P+Y`. Each output is clamped to 0..1 and rounded to duty 0..1023. Zero throttle, disarmed, invalid or expired commands select zero output. Commands are forwarded once per input without refreshing their timestamps; the motor worker independently enforces its 100 ms command timeout.
+
+The matrix assumes positive roll increases left motors, positive pitch increases front motors, and positive yaw increases M1/M4 while decreasing M2/M3. Verify motor rotation and sensor-to-frame signs before using armed commands. PID includes integral limits and conditional integration at its own output limits. Independent motor clipping has no saturation feedback to PID or allocation priority yet. See [mixer task and command interface](docs/mixer-task.md).
 
 ### Project drivers and ESP-IDF
 
@@ -256,6 +300,16 @@ Motor commands use `MotorDuty` in M1–M4 order, with values from **0 to 1023**.
 | `driver/motor_pwm`   | Configure motor pins through `Gpio`, then drive four LEDC PWM channels at 20 kHz with 10-bit duty                  |
 
 `I2cBus` owns port 0 and validates SDA/SCL through `Gpio`. Its devices must be removed before the bus is destroyed. The MPU6050 driver currently owns its own bus and device. GPIO operations use native SDK declarations, including pull-up constants; fake peripheral implementations are outside the production drivers.
+
+### Network and browser controller
+
+Select **Mini quadcopter → Control link** in `idf.py menuconfig`: Wi-Fi SoftAP or BLE GATT. Wi-Fi serves the embedded `app_control/` page at **http://192.168.4.1**; default AP is `MiniQuadcopter`, password `quadbench123`. Set your own password in menuconfig. BLE uses authenticated pairing with a configurable passkey (default `123456`) and the same static web app hosted on HTTPS or localhost in a browser supporting Web Bluetooth.
+
+Both backends share 20-byte binary commands and telemetry. The browser uses two Mode 2 joysticks: left throttle/yaw and right roll/pitch, with simultaneous touch, mouse and keyboard support. Releasing the left stick returns throttle/yaw to zero; releasing the right returns roll/pitch to center. `task_network` validates the session, sequence, ranges and 100 ms expiry, then exposes setpoints through `get_network_pilot_command()`. It peeks at attitude telemetry without consuming messages. The web page resets gestures on stale telemetry and closes the link when hidden, unfocused or stalled; reconnecting never arms the system.
+
+Network Arm requires an active PID worker, healthy sensors/motor worker and a fresh all-zero pilot packet. A new post-arm pilot packet is required for output. PID preserves the original source timestamp and expiry through the mixer and motor gate. Gain values are untuned bench defaults; verify sensor/motor signs before powered control. See [PID API, frame convention and tuning](docs/pid-task.md). See [network setup, web usage and binary protocol](docs/network-task.md).
+
+The phone UI uses a landscape cockpit: two central joysticks, connection status/mode in the top bar and reset/arm/disarm/emergency stop in the bottom bar. Open the gear or connection badge for settings and telemetry; close the drawer to use the sticks. Portrait adapts to the same controls without requiring page scrolling.
 
 ### IMU and attitude processing (`task_mpu6050`)
 
@@ -272,7 +326,7 @@ Default wiring is **SDA GPIO6**, **SCL GPIO7**, address **0x68** (`0x69` with AD
 
 ### Bundled SDK
 
-`third_party/esp-idf/` is a reduced source snapshot stored as regular repository files, rather than a Git submodule. It retains 32 components required by the application and bootloader, including GPIO, I²C, LEDC, FreeRTOS and their dependencies. Examples, SDK documentation/tests, unused components and other chip support are omitted.
+`third_party/esp-idf/` is a reduced source snapshot stored as regular repository files, rather than a Git submodule. It retains 51 components required by the application and bootloader, including GPIO, I²C, LEDC, FreeRTOS, Wi-Fi, HTTP/TCP-IP, NimBLE and their dependencies. Unused Bluedroid and BLE Mesh keep only build/Kconfig/license metadata. Examples, SDK documentation/tests, unused components and other chip support are omitted.
 
 Both CMake entry points load this SDK through `cmake/esp_idf.cmake`, select ESP32-C3 and enable `MINIMAL_BUILD`. Compiler binaries and Python packages are installed separately. New peripherals, network features or SDK configuration changes may require updating the manifest and regenerating the subset. See [SDK selection and regeneration](third_party/README.md).
 
@@ -294,21 +348,17 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
+Press **Ctrl+C** to exit the monitor and return to the terminal. The repository includes `esp-idf-monitor.cfg` with `exit_key = C` at both build entry points (repository root and `firmware/`). Restart any monitor session already running to load this setting. Exiting the host monitor leaves the board firmware running.
+
 Replace the serial port with the board's actual port. ESP-IDF installs tools and the Python environment under `~/.espressif`. Generated configuration and build outputs are `firmware/sdkconfig` and `firmware/build/`, both ignored by Git. The root `CMakeLists.txt` is an alternative entry point for the same application; the commands above match the VS Code CMake source directory.
 
 `platformio.ini` currently contains basic board/framework settings and serial speeds. It does not configure the bundled SDK path; the native ESP-IDF commands above are the documented build workflow. VS Code reads `firmware/build/compile_commands.json`; adjust its compiler path if the toolchain is installed somewhere other than the configured PlatformIO directory.
 
 ### Remaining flight-control work
 
-`pid_controller.{h,cpp}` and `tasks/failsafe.{h,cpp}` are empty placeholders. A motor mixer, pilot command transport, integrated arming policy and full flight-control loop are not implemented.
+`tasks/task_pid.{h,cpp}` implements the supplied PID API and a cascaded roll/pitch attitude-to-rate controller plus yaw-rate control. It runs on fresh attitude samples, resets on disarm/zero throttle/fault and preserves the network lease through motor output. See [PID task](docs/pid-task.md) for gains, units, sensor mounting and arming behavior.
 
-The intended pipeline after bringing up the existing workers is:
-
-1. Receive pilot commands through a transport/protocol still to be selected.
-2. Compute rate/attitude PID corrections from sensor estimates.
-3. Mix throttle and roll/pitch/yaw corrections into M1–M4 commands.
-4. Apply arming, limits and failsafe decisions, then submit refreshed motor commands.
-5. Monitor timing, sensor health and motor output on a restrained rig.
+Hardware work remains: tune gains on a restrained rig, verify all sensor/motor signs, measure radio latency and scheduling, and validate fault/expiry shutdown. Battery monitoring, tilt/crash detection, mixer saturation feedback and an independent motor cutoff are still pending. No flight stability or hardware timing has been validated.
 
 The driver's current 20 kHz PWM setting still requires hardware checks for motor response, switch temperature, current and noise.
 
@@ -335,7 +385,7 @@ The driver's current 20 kHz PWM setting still requires hardware checks for motor
 - [ ] Test each motor individually **without propellers**.
 - [ ] Verify PWM-to-motor mapping M1–M4.
 - [ ] Verify motor spin direction and propeller handedness.
-- [ ] Implement disarmed-on-boot, signal-loss timeout, and emergency motor cutoff.
+- [ ] Validate disarmed-on-boot, local command timeout and emergency cutoff on hardware; add pilot-link loss handling.
 - [ ] Measure total takeoff mass and per-motor thrust using a safe test fixture.
 - [ ] Verify motor and MOSFET temperatures after representative runs.
 - [ ] Confirm controller response and mixer signs on a restrained rig.
@@ -358,7 +408,9 @@ The driver's current 20 kHz PWM setting still requires hardware checks for motor
 - [ ] Confirm exact ESP32-C3 Mini board and its external 3.3 V supply requirements.
 - [ ] Select battery capacity and discharge rating after motor current measurements.
 - [ ] Confirm 720 motor propeller CW/CCW pairs and measured thrust.
-- [ ] Choose control link (Wi-Fi/BLE/other), protocol, and failsafe timeout.
+- [X] Add selectable Wi-Fi/BLE transport and browser controller with a shared expiring command protocol.
+- [X] Connect pilot expiry to cascaded PID, mixer and motor authorization.
+- [ ] Validate actual radio/browser latency and tune PID on the airframe.
 - [ ] Choose IMU mounting orientation and vibration isolation.
 - [ ] Decide whether to add a battery voltage sensing divider/ADC.
 - [ ] Finalize PCB/wiring schematic and validate it electrically.

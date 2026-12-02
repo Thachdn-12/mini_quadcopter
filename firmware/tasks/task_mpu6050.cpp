@@ -35,13 +35,23 @@ void run_mpu6050(TaskContext& context) {
     ESP_LOGI("TASK MPU 6050", "MPU6050 initialized; keep level/still, +Z up for calibration");
     publish_imu(context, frame);
     vTaskDelay(pdMS_TO_TICKS(2000));
-    frame.error = imu.calibrate();
-    if (frame.error != ESP_OK) {
-        ESP_LOGE("TASK MPU 6050", "MPU6050 calibration failed: %s; see mpu6050 diagnostics",
-                 esp_err_to_name(frame.error));
-        frame.state = ImuState::Fault;
+    // A rejected window (bump, vibration) is retried; the IMU stays unavailable,
+    // so arming remains blocked until a clean calibration succeeds.
+    for (unsigned attempt = 1;; ++attempt) {
+        frame.error = imu.calibrate();
+        if (frame.error == ESP_OK) break;
+        if (frame.error != ESP_ERR_INVALID_STATE) {
+            // Bus/read failures are not fixed by holding still.
+            ESP_LOGE("TASK MPU 6050", "MPU6050 calibration failed: %s; see mpu6050 diagnostics",
+                     esp_err_to_name(frame.error));
+            frame.state = ImuState::Fault;
+            publish_imu(context, frame);
+            return;
+        }
+        ESP_LOGW("TASK MPU 6050", "Calibration attempt %u rejected; keep still, retrying in 1 s",
+                 attempt);
         publish_imu(context, frame);
-        return;
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
     frame.bias = imu.bias();
     ESP_LOGI("TASK MPU 6050", "MPU6050 calibration successful; starting sample stream");

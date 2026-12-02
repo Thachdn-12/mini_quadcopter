@@ -191,7 +191,12 @@ esp_err_t Mpu6050::calibrate(size_t sample_count) {
         return ESP_ERR_INVALID_STATE;
     }
     for (size_t axis = 0; axis < 6; ++axis) {
-        const double max_variance = axis < 3 ? 0.0004 : 0.25;
+        // Limits reject handling/rotation, not sensor noise: with 400 samples, even
+        // 2 dps of noise biases the mean by only ~0.1 dps. Hand-held motion is larger.
+        constexpr double kMaxAccelStdG = 0.03;
+        constexpr double kMaxGyroStdDps = 2.0;
+        const double max_variance = axis < 3 ? kMaxAccelStdG * kMaxAccelStdG
+                                             : kMaxGyroStdDps * kMaxGyroStdDps;
         if (stats[axis].variance(sample_count) > max_variance) {
             ESP_LOGW(kTag, "Calibration rejected: %s %c std=%.4f exceeds %.4f %s",
                      axis < 3 ? "accel" : "gyro", static_cast<int>('X' + axis % 3),
@@ -199,8 +204,9 @@ esp_err_t Mpu6050::calibrate(size_t sample_count) {
                      axis < 3 ? "g" : "dps");
             return ESP_ERR_INVALID_STATE;
         }
-        if (axis >= 3 && std::fabs(stats[axis].mean) > 5.0) {
-            ESP_LOGW(kTag, "Calibration rejected: gyro %c mean=%.3f dps exceeds +/-5 dps",
+        // MPU-6050 datasheet: initial zero-rate output tolerance is +/-20 dps at 25 C.
+        if (axis >= 3 && std::fabs(stats[axis].mean) > 20.0) {
+            ESP_LOGW(kTag, "Calibration rejected: gyro %c mean=%.3f dps exceeds +/-20 dps",
                      static_cast<int>('X' + axis % 3), stats[axis].mean);
             return ESP_ERR_INVALID_STATE;
         }

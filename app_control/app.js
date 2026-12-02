@@ -11,6 +11,10 @@ let session = 0, sequence = 0, serverTick = 0, lastTelemetry = 0, pendingOperati
 let inFlight = false, controllerAvailable = false, visibleState = 0, lastResult = 0;
 const demand = {throttle: 0, roll: 0, pitch: 0, yaw: 0};
 const joysticks = [];
+// Must match firmware kMotorCommandMaxAgeUs (task_motor.h).
+const LEASE_MS = 250;
+// Send the next command soon after each reply; the lease covers one round trip.
+const SEND_INTERVAL_MS = 20;
 
 function zeroControls() {
   for (const joystick of joysticks) joystick.reset();
@@ -24,7 +28,7 @@ function renderInputs() {
   $('yaw-value').textContent = `${(demand.yaw / 100).toFixed(1)}°/s`;
 }
 function controlsAreFresh() {
-  return !!link && !!session && !connecting && !document.hidden && performance.now() - lastTelemetry < 100;
+  return !!link && !!session && !connecting && !document.hidden && performance.now() - lastTelemetry < LEASE_MS;
 }
 function joystickInputAllowed() {
   return controlsAreFresh() && $('info-panel').hidden;
@@ -154,7 +158,7 @@ function telemetry(bytes) {
   if (!receivedSession) throw new Error('Control session ended');
   const firstConnection = receivedSession !== session;
   if (firstConnection) { session = receivedSession; sequence = 0; zeroControls(); }
-  else if (performance.now() - lastTelemetry >= 100) zeroControls();
+  else if (performance.now() - lastTelemetry >= LEASE_MS) zeroControls();
   serverTick = v.getUint16(18, true);
   lastTelemetry = performance.now();
   visibleState = v.getUint8(2);
@@ -211,7 +215,7 @@ async function tick() {
     disconnected('Telemetry lost; reconnect to continue'); return;
   }
   if (inFlight) return;
-  const fresh = session && performance.now() - lastTelemetry < 100;
+  const fresh = session && performance.now() - lastTelemetry < LEASE_MS;
   const operation = pendingOperation;
   try {
     if (current.kind === 'wifi') {
@@ -251,7 +255,7 @@ $('connect').onclick = async () => {
       socket.onopen = () => {
         if (link !== current) return;
         connecting = false; lastTelemetry = performance.now();
-        timer = setInterval(tick, 50); tick(); updateButtons();
+        timer = setInterval(tick, SEND_INTERVAL_MS); tick(); updateButtons();
       };
       socket.onmessage = event => {
         if (link !== current) return;

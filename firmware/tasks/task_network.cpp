@@ -17,12 +17,13 @@
 #include "task_messages.h"
 #include "task_failsafe.h"
 #include "task_pid.h"
+#include "task_motor.h"
 #include "network/network_transport.h"
 
 namespace quad {
 namespace {
 constexpr char kTag[] = "TASK NETWORK";
-constexpr int64_t kCommandAgeUs = 100000;
+constexpr int64_t kCommandAgeUs = kMotorCommandMaxAgeUs;
 enum class Result : uint8_t { Ok, Invalid, Expired, NotReady, NoController, Busy };
 struct ReceivedPacket {
     uint8_t bytes[kNetworkPacketSize];

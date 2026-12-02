@@ -59,8 +59,11 @@ esp_err_t MotorPwm::write(const MotorDuty& duty) {
     }
     // Channel updates are sequential, not simultaneous across all four motors.
     for (size_t i = 0; i < duty.size(); ++i) {
-        const esp_err_t error = ledc_set_duty_and_update(
-            LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(i), duty[i], 0);
+        // Plain set+update: ledc_set_duty_and_update() needs the fade service.
+        // ledc_update_duty() also re-enables output after ledc_stop().
+        const auto channel = static_cast<ledc_channel_t>(i);
+        esp_err_t error = ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty[i]);
+        if (error == ESP_OK) error = ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
         if (error != ESP_OK) {
             (void)stop();
             return error;

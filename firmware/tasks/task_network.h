@@ -20,7 +20,7 @@ struct PilotCommand {
     int64_t expires_us = 0;   // Limited by the echoed server clock as well as receipt.
 };
 
-// Copies the latest command only while its connection and 100 ms lease are valid.
+// Copies the latest command only while its connection and kMotorCommandMaxAgeUs lease are valid.
 // Does not refresh its timestamp or forward anything to the motor/mixer.
 esp_err_t get_network_pilot_command(PilotCommand& command);
 void task_network_init(void* context);

@@ -1,0 +1,10 @@
+/firmware/build/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+/tests/
+/build/
+/.pio/
+/.vscode/
+/third_party/
+__pycache__/
+*.py[cod]
